@@ -191,6 +191,18 @@ class PackageScanQuotaTests(TestCase):
         response = self.client.get("/api/v1.1/user/subscriptions/usage/")
         self.assertEqual(response.data["scan_usage"]["used"], 3)
 
+    def test_usage_excludes_draft_qrs_like_the_qr_list(self):
+        self.qr.is_draft = True
+        self.qr.save(update_fields=["is_draft"])
+        QRAnalytics.objects.create(qr=self.qr, total_scans=3, unique_scans=2)
+        self.client.force_authenticate(self.user)
+
+        response = self.client.get("/api/v1.1/user/subscriptions/usage/")
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.data["qr_usage"]["used"], 1)
+        self.assertEqual(response.data["scan_usage"]["used"], 0)
+
     def test_per_qr_visitor_limit_still_blocks_scans_below_package_quota(self):
         self.plan.max_scans = 5
         self.plan.save(update_fields=["max_scans"])

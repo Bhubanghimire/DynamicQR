@@ -18,6 +18,7 @@ def qrs_billed_to(user):
     """Active QR codes charged to the account owner."""
     return QRCode.objects.filter(
         is_deleted=False,
+        is_draft=False,
     ).filter(
         Q(project__owner=user)
         | Q(project__isnull=True, created_by=user)
