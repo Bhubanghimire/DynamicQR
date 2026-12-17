@@ -2,7 +2,7 @@ import uuid
 from decimal import Decimal
 
 from django.db import models, transaction
-from django.db.models import Q
+from django.db.models import F, OuterRef, Q, Subquery
 from django.utils import timezone
 
 from accounts.models import User
@@ -488,10 +488,21 @@ class Subscription(SoftDeletable):
 
             subscription.status = cls.Status.ACTIVE
             subscription.billing_duration_days = billing_duration_days
-            subscription.auto_renew = subscription.auto_renew or auto_renew_enabled
+            new_dodo_contract = (
+                invoice.dodo_subscription_id
+                and not invoice.subscription_id
+                and invoice.dodo_subscription_id != subscription.dodo_subscription_id
+            )
+            if new_dodo_contract:
+                subscription.dodo_subscription_id = invoice.dodo_subscription_id
+                subscription.auto_renew = auto_renew_enabled
+                subscription.price = invoice.total
+                subscription.currency_id = invoice.currency_id
+            else:
+                subscription.auto_renew = subscription.auto_renew or auto_renew_enabled
             subscription.last_renewal_date = now
-            subscription.next_billing_date = subscription.expires_at
-            if invoice.dodo_subscription_id:
+            subscription.next_billing_date = subscription.expires_at if subscription.auto_renew else None
+            if not subscription.dodo_subscription_id and invoice.dodo_subscription_id:
                 subscription.dodo_subscription_id = invoice.dodo_subscription_id
             if not subscription.payment_method and invoice.payment_method:
                 subscription.payment_method = invoice.payment_method
@@ -505,6 +516,8 @@ class Subscription(SoftDeletable):
                     "last_renewal_date",
                     "next_billing_date",
                     "dodo_subscription_id",
+                    "price",
+                    "currency",
                     "payment_method",
                     "updated_at",
                 ]
@@ -515,6 +528,11 @@ class Subscription(SoftDeletable):
     @classmethod
     def get_active_subscription_for_user(cls, user):
         now = timezone.now()
+        activation = Invoice.objects.filter(
+            subscription_id=OuterRef("pk"),
+            status=Invoice.Status.PAID,
+            metadata__activates_plan=True,
+        ).order_by("-paid_at").values("paid_at")[:1]
         return (
             cls.objects.filter(
                 user=user,
@@ -524,7 +542,13 @@ class Subscription(SoftDeletable):
                 | Q(expires_at__isnull=True, package_plan__package__is_free=True)
             )
             .select_related("package_plan", "package_plan__package", "package_plan__duration")
-            .order_by("package_plan__package__is_free", "-expires_at", "-created_at")
+            .alias(last_activation=Subquery(activation))
+            .order_by(
+                "package_plan__package__is_free",
+                F("last_activation").desc(nulls_last=True),
+                "-expires_at",
+                "-created_at",
+            )
             .first()
         )
 
@@ -761,8 +785,20 @@ class Invoice(SoftDeletable):
             self.invoice_number = self.generate_invoice_number()
         super().save(*args, **kwargs)
 
+    @transaction.atomic
     def mark_as_paid(self, payment_id=None, subscription_id=None):
-        """Mark invoice as paid and update Dodo references"""
+        """Apply a paid invoice to its subscription once."""
+        User.objects.select_for_update().get(pk=self.user_id)
+        if not self._state.adding and Invoice.objects.filter(
+            pk=self.pk, status=self.Status.PAID, subscription__isnull=False,
+        ).exists():
+            self.refresh_from_db()
+            return self
+
+        if self.package_plan_id and not self.subscription_id:
+            active = Subscription.get_active_subscription_for_user(self.user_id)
+            if active is None or active.package_plan_id != self.package_plan_id:
+                self.metadata = {**(self.metadata or {}), "activates_plan": True}
         self.status = self.Status.PAID
         self.paid_at = timezone.now()
 
