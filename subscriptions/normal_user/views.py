@@ -623,28 +623,20 @@ class PaymentViewSet(viewsets.ViewSet):
             .first()
         )
 
-    def _cancel_dodo_auto_renew(self, subscription):
-        if not subscription.dodo_subscription_id:
-            return
-
-        client = self._get_dodo_client()
-        try:
-            client.subscriptions.update(
-                subscription.dodo_subscription_id,
-                status="cancelled",
-                cancel_at_next_billing_date=True,
-                cancel_reason="cancelled_by_customer",
-                cancellation_comment="Auto-renew cancelled by customer via DynamicQR.",
-            )
-        except Exception as e:
-            logger.error(f"Failed to cancel Dodo auto-renew: {str(e)}")
-            # Continue even if Dodo update fails
-
-    # views.py - Fix subscription checkout data
-
-    # views.py - Fix subscription checkout data
-
-    # views.py - Fix subscription creation
+    def _check_previous_plan_billing(self, user):
+        active = Subscription.objects.filter(
+            user=user,
+            dodo_subscription_id__isnull=False,
+        ).exclude(dodo_subscription_id="")
+        for subscription in active:
+            try:
+                remote = self._get_dodo_client().subscriptions.retrieve(subscription.dodo_subscription_id)
+            except Exception:
+                logger.warning("Could not check Dodo renewal before plan change")
+                return Response({"detail": "Could not confirm previous plan billing. Please retry."}, status=503)
+            if not remote.cancel_at_next_billing_date and remote.status not in {"cancelled", "expired", "failed"}:
+                return Response({"detail": "Disable auto-renew on your existing Dodo subscription before starting a new checkout."}, status=409)
+        return None
 
     def _build_subscription_checkout_data(self, plan, invoice, request_user):
         """
@@ -704,15 +696,6 @@ class PaymentViewSet(viewsets.ViewSet):
             return Response({"detail": "eSewa checkout requires an NPR package price."}, status=400)
         if str(request.data.get("auto_renew", "false")).lower() in {"true", "1", "yes"}:
             return Response({"detail": "eSewa checkout does not support auto-renew."}, status=400)
-        if Subscription.objects.filter(
-            user=request.user, status=Subscription.Status.ACTIVE,
-            auto_renew=True, dodo_subscription_id__isnull=False,
-            expires_at__gt=timezone.now(),
-        ).exists():
-            return Response(
-                {"detail": "Disable your active Dodo auto-renew before paying with eSewa."},
-                status=409,
-            )
         if not settings.ESEWA_PRODUCT_CODE or not settings.ESEWA_SECRET_KEY or not settings.ESEWA_CALLBACK_BASE_URL:
             return Response({"detail": "eSewa is not configured."}, status=503)
 
@@ -720,6 +703,23 @@ class PaymentViewSet(viewsets.ViewSet):
         # Lock the user row so concurrent requests cannot both create one.
         with transaction.atomic():
             get_user_model().objects.select_for_update().get(pk=request.user.pk)
+            if Invoice.objects.filter(
+                user=request.user, status=Invoice.Status.PENDING, subscription__isnull=True,
+                due_date__gt=timezone.now(), metadata__auto_renew=True,
+            ).exists():
+                return Response({"detail": "A recurring Dodo checkout is already in progress."}, status=409)
+            if Subscription.objects.filter(
+                user=request.user, status=Subscription.Status.ACTIVE,
+                auto_renew=True, dodo_subscription_id__isnull=False,
+                expires_at__gt=timezone.now(),
+            ).exists():
+                return Response(
+                    {"detail": "Disable your active Dodo auto-renew before paying with eSewa."},
+                    status=409,
+                )
+            billing_error = self._check_previous_plan_billing(request.user)
+            if billing_error is not None:
+                return billing_error
             invoice = Invoice.objects.filter(
                 user=request.user, package_plan=plan, amount=price.price,
                 total=price.price, currency=price.currency,
@@ -876,28 +876,48 @@ class PaymentViewSet(viewsets.ViewSet):
                 "country": billing_address.country,
                 "phone": billing_address.phone,
             }
-        invoice = Invoice.objects.create(
-            user=request.user,
-            package_plan=plan,
-            amount=price.price,
-            tax=0,
-            total=price.price,
-            currency=price.currency,
-            due_date=timezone.now() + timezone.timedelta(hours=24),
-            status=Invoice.Status.PENDING,
-            billing_address=billing_snapshot,
-            metadata={
-                "user_email": request.user.email,
-                "plan_name": self._build_plan_name(plan),
-                "plan_id": str(plan.id),
-                "package_plan_price_id": str(price.id),
-                "package_plan_price": str(price.price),
-                "package_plan_currency": price.currency.code,
-                "duration_days": plan.duration.days if plan.duration else 0,
-                "billing_duration_days": plan.duration.days if plan.duration else 0,
-                "auto_renew": auto_renew,
-            }
-        )
+        with transaction.atomic():
+            get_user_model().objects.select_for_update().get(pk=request.user.pk)
+            billing_error = self._check_previous_plan_billing(request.user)
+            if billing_error is not None:
+                return billing_error
+            if auto_renew:
+                if Invoice.objects.filter(
+                    user=request.user, status=Invoice.Status.PENDING, due_date__gt=timezone.now(),
+                    metadata__payment_provider="esewa",
+                ).exists():
+                    return Response({"detail": "An eSewa checkout is already in progress."}, status=409)
+                pending = Invoice.objects.filter(
+                    user=request.user, status=Invoice.Status.PENDING, subscription__isnull=True,
+                    due_date__gt=timezone.now(), metadata__auto_renew=True,
+                ).first()
+                if pending:
+                    checkout_url = pending.metadata.get("checkout_url")
+                    if checkout_url and pending.metadata.get("package_plan_price_id") == str(price.id):
+                        return self._dodo_checkout_response(pending, plan, checkout_url)
+                    return Response({"detail": "A recurring checkout is already in progress. Please finish that checkout."}, status=409)
+            invoice = Invoice.objects.create(
+                user=request.user,
+                package_plan=plan,
+                amount=price.price,
+                tax=0,
+                total=price.price,
+                currency=price.currency,
+                due_date=timezone.now() + timezone.timedelta(hours=24),
+                status=Invoice.Status.PENDING,
+                billing_address=billing_snapshot,
+                metadata={
+                    "user_email": request.user.email,
+                    "plan_name": self._build_plan_name(plan),
+                    "plan_id": str(plan.id),
+                    "package_plan_price_id": str(price.id),
+                    "package_plan_price": str(price.price),
+                    "package_plan_currency": price.currency.code,
+                    "duration_days": plan.duration.days if plan.duration else 0,
+                    "billing_duration_days": plan.duration.days if plan.duration else 0,
+                    "auto_renew": auto_renew,
+                }
+            )
 
         try:
             client = self._get_dodo_client()
@@ -1070,7 +1090,8 @@ class PaymentViewSet(viewsets.ViewSet):
         # Save session ID to invoice
         if session_id:
             invoice.dodo_checkout_session_id = session_id
-            invoice.save(update_fields=["dodo_checkout_session_id"])
+            invoice.metadata = {**invoice.metadata, "checkout_url": checkout_url}
+            invoice.save(update_fields=["dodo_checkout_session_id", "metadata"])
 
         logger.info(f"✅ Checkout session created for invoice {invoice.invoice_number}")
         logger.info(f"   Session ID: {session_id}")
@@ -1079,18 +1100,21 @@ class PaymentViewSet(viewsets.ViewSet):
         logger.info(f"   Product ID: {price.dodo_product_id}")
         logger.info(f"   Auto-Renew: {auto_renew}")
 
+        return self._dodo_checkout_response(invoice, plan, checkout_url)
+
+    def _dodo_checkout_response(self, invoice, plan, checkout_url):
         return Response(
             {
                 "message": "Checkout session created successfully.",
                 "data": {
                     "checkout_url": checkout_url,
-                    "session_id": session_id,
+                    "session_id": invoice.dodo_checkout_session_id,
                     "invoice_number": invoice.invoice_number,
                     "invoice_id": str(invoice.id),
-                    "amount": str(price.price),
-                    "currency": price.currency.code,
+                    "amount": str(invoice.total),
+                    "currency": invoice.currency.code,
                     "plan_name": self._build_plan_name(plan),
-                    "auto_renew": auto_renew,
+                    "auto_renew": invoice.metadata["auto_renew"],
                 },
             },
             status=status.HTTP_201_CREATED,
@@ -1122,7 +1146,36 @@ class PaymentViewSet(viewsets.ViewSet):
 
     # views.py - Add these methods inside PaymentViewSet
 
+    def _set_dodo_auto_renew(self, subscription, *, enabled):
+        if subscription.dodo_subscription_id:
+            cancel_at_period_end = not enabled
+            try:
+                provider = self._get_dodo_client().subscriptions
+                remote = provider.update(
+                    subscription.dodo_subscription_id,
+                    cancel_at_next_billing_date=cancel_at_period_end,
+                )
+                if getattr(remote, "cancel_at_next_billing_date", None) is None:
+                    remote = provider.retrieve(subscription.dodo_subscription_id)
+                terminal = remote.status in {"cancelled", "expired", "failed"}
+                if enabled and terminal:
+                    return Response({"detail": "This Dodo subscription has ended. Start a new checkout to renew."}, status=409)
+                if not terminal and remote.cancel_at_next_billing_date is not cancel_at_period_end:
+                    return Response({"detail": "Dodo did not apply the auto-renew change. Please retry."}, status=502)
+            except Exception:
+                logger.warning("Dodo did not confirm the auto-renew change")
+                return Response({"detail": "Could not change auto-renew with Dodo. Please retry."}, status=502)
+
+        subscription.auto_renew = enabled
+        fields = ["auto_renew", "updated_at"]
+        if enabled and subscription.billing_duration_days and not subscription.next_billing_date:
+            subscription.next_billing_date = subscription.expires_at
+            fields.append("next_billing_date")
+        subscription.save(update_fields=fields)
+        return None
+
     @action(detail=False, methods=["post"], url_path="disable-auto-renew")
+    @transaction.atomic
     def disable_auto_renew(self, request):
         """
         Disable auto-renew for a subscription
@@ -1138,6 +1191,7 @@ class PaymentViewSet(viewsets.ViewSet):
             )
 
         try:
+            get_user_model().objects.select_for_update().get(pk=request.user.pk)
             subscription = Subscription.objects.get(
                 id=subscription_id,
                 user=request.user,
@@ -1145,35 +1199,15 @@ class PaymentViewSet(viewsets.ViewSet):
             )
 
             # Check if already disabled
-            if not subscription.auto_renew:
+            if not subscription.auto_renew and not subscription.dodo_subscription_id:
                 return Response(
                     {"detail": "Auto-renew is already disabled for this subscription."},
                     status=status.HTTP_400_BAD_REQUEST
                 )
 
-            # Cancel auto-renew in Dodo (keep subscription active)
-            if subscription.dodo_subscription_id:
-                try:
-                    client = self._get_dodo_client()
-                    # Try to cancel at next billing date
-                    try:
-                        client.subscriptions.update(
-                            subscription.dodo_subscription_id,
-                            cancel_at_next_billing_date=True,
-                            cancel_reason="disabled_by_customer",
-                            cancellation_comment="Auto-renew disabled by customer"
-                        )
-                        logger.info(f"✅ Dodo auto-renew disabled: {subscription.dodo_subscription_id}")
-                    except Exception as e:
-                        logger.warning(f"⚠️ Could not update Dodo subscription: {str(e)}")
-                        # Continue even if Dodo update fails - we'll sync later
-                except Exception as e:
-                    logger.error(f"❌ Error cancelling Dodo auto-renew: {str(e)}")
-                    # Continue even if Dodo update fails
-
-            # Update local subscription
-            subscription.auto_renew = False
-            subscription.save(update_fields=["auto_renew", "updated_at"])
+            provider_error = self._set_dodo_auto_renew(subscription, enabled=False)
+            if provider_error is not None:
+                return provider_error
 
             logger.info(f"✅ Auto-renew disabled for subscription {subscription.id} by user {request.user.id}")
 
@@ -1199,6 +1233,7 @@ class PaymentViewSet(viewsets.ViewSet):
             )
 
     @action(detail=False, methods=["post"], url_path="enable-auto-renew")
+    @transaction.atomic
     def enable_auto_renew(self, request):
         """
         Enable auto-renew for a subscription
@@ -1214,6 +1249,7 @@ class PaymentViewSet(viewsets.ViewSet):
             )
 
         try:
+            get_user_model().objects.select_for_update().get(pk=request.user.pk)
             subscription = Subscription.objects.get(
                 id=subscription_id,
                 user=request.user,
@@ -1234,26 +1270,17 @@ class PaymentViewSet(viewsets.ViewSet):
                     status=status.HTTP_400_BAD_REQUEST
                 )
 
-            # Enable auto-renew in Dodo (if supported)
-            if subscription.dodo_subscription_id:
-                try:
-                    client = self._get_dodo_client()
-                    # Try to enable auto-renew
-                    # Note: Dodo might not support direct auto-renew update
-                    # If not, you may need to create a new subscription
-                    logger.info(f"✅ Auto-renew enabled in Dodo: {subscription.dodo_subscription_id}")
-                except Exception as e:
-                    logger.warning(f"⚠️ Could not update Dodo subscription: {str(e)}")
-                    # Continue even if Dodo update fails
+            current = Subscription.get_active_subscription_for_user(request.user)
+            pending_checkout = Invoice.objects.filter(
+                user=request.user, status=Invoice.Status.PENDING, due_date__gt=timezone.now(),
+                subscription__isnull=True,
+            ).exists()
+            if not current or current.pk != subscription.pk or pending_checkout:
+                return Response({"detail": "Auto-renew can only be enabled on the current plan without a pending checkout."}, status=409)
 
-            # Update local subscription
-            subscription.auto_renew = True
-            subscription.save(update_fields=["auto_renew", "updated_at"])
-
-            # Calculate next billing date
-            if subscription.billing_duration_days and not subscription.next_billing_date:
-                subscription.next_billing_date = subscription.expires_at
-                subscription.save(update_fields=["next_billing_date"])
+            provider_error = self._set_dodo_auto_renew(subscription, enabled=True)
+            if provider_error is not None:
+                return provider_error
 
             logger.info(f"✅ Auto-renew enabled for subscription {subscription.id} by user {request.user.id}")
 
@@ -1396,18 +1423,14 @@ class PaymentViewSet(viewsets.ViewSet):
                 user=request.user
             )
 
-            subscription = Subscription.objects.filter(user=request.user).first()
-            if (invoice.metadata or {}).get("payment_provider") == "esewa" and invoice.subscription:
-                subscription = invoice.subscription
-            elif not subscription and invoice.subscription:
-                subscription = invoice.subscription
+            subscription = invoice.subscription or Subscription.get_active_subscription_for_user(request.user)
 
             return Response({
                 "invoice_number": invoice.invoice_number,
                 "status": invoice.status,
                 "amount": invoice.amount,
                 "total": invoice.total,
-                "currency": invoice.currency,
+                "currency": invoice.currency.code,
                 "paid_at": invoice.paid_at,
                 "dodo_payment_id": invoice.dodo_payment_id,
                 "dodo_subscription_id": invoice.dodo_subscription_id,

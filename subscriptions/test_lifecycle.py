@@ -112,6 +112,7 @@ class SubscriptionLifecycleTests(TestCase):
         paid.save(update_fields=["scan_limit_remaining"])
 
         second = invoice(subscription=paid)
+        retry = Invoice.objects.get(pk=second.pk)
         second.mark_as_paid()
         paid.refresh_from_db()
 
@@ -121,6 +122,13 @@ class SubscriptionLifecycleTests(TestCase):
         self.assertEqual(paid.scan_limit_remaining, 7)
         self.assertEqual(Subscription.get_active_subscription_for_user(user).pk, paid.pk)
         self.assertEqual(Subscription.get_usage_subscription_for_user(user).pk, paid.pk)
+
+        # A caller can load the invoice before another request applies it.
+        retry.mark_as_paid()
+        paid.refresh_from_db()
+        self.assertEqual(paid.expires_at, initial_expiry + timezone.timedelta(days=30))
+        self.assertEqual(paid.scan_limit_remaining, 7)
+        self.assertEqual(retry.paid_at, second.paid_at)
 
 
 class PackageScanQuotaTests(TestCase):
