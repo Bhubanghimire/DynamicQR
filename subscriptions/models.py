@@ -83,6 +83,7 @@ class Package(SoftDeletable):
 
 class Duration(SoftDeletable):
     name = models.CharField(max_length=100, unique=True)
+    status = models.BooleanField(default=True)
     days = models.PositiveIntegerField(null=True, blank=True)
     discount = models.PositiveIntegerField(default=0)
 

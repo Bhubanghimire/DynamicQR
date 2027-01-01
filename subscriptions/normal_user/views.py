@@ -117,7 +117,7 @@ class DurationViewSet(mixins.ListModelMixin, viewsets.GenericViewSet):
             return [permission() for permission in self.permission_classes]
 
     def get_queryset(self):
-        return Duration.objects.all().order_by("days", "name")
+        return Duration.objects.filter(status=True).order_by("days", "name")
 
 
 class PackageViewSet(mixins.ListModelMixin, mixins.RetrieveModelMixin, viewsets.GenericViewSet):
