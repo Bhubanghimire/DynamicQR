@@ -88,6 +88,7 @@ class DurationAdmin(admin.ModelAdmin):
     list_display = (
         "name",
         "days",
+        "status",
         "discount"
     )
 
@@ -106,6 +107,7 @@ class DurationAdmin(admin.ModelAdmin):
             {
                 "fields": (
                     "name",
+                    "status",
                     "discount",
                     "days",
                 )

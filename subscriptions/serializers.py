@@ -10,6 +10,7 @@ class DurationSerializer(serializers.ModelSerializer):
         fields = (
             "id",
             "name",
+            "status",
             "discount",
             "days",
         )
@@ -21,6 +22,7 @@ class AdminDurationSerializer(serializers.ModelSerializer):
         fields = (
             "id",
             "name",
+            "status",
             "days",
             "discount",
             "created_at",
