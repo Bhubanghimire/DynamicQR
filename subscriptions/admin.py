@@ -88,6 +88,7 @@ class DurationAdmin(admin.ModelAdmin):
     list_display = (
         "name",
         "days",
+        "status",
         "discount"
     )
 
@@ -106,6 +107,7 @@ class DurationAdmin(admin.ModelAdmin):
             {
                 "fields": (
                     "name",
+                    "status",
                     "discount",
                     "days",
                 )
@@ -861,4 +863,4 @@ class PaymentProviderAdmin(admin.ModelAdmin):
 
 @admin.register(PackagePlanPrice)
 class PaymentPriceAdmin(admin.ModelAdmin):
-    list_display = ["id"]
+    list_display = ["id", "package_plan","price", "dodo_product_id", "created_at", "updated_at"]
