@@ -41,7 +41,7 @@ class DurationViewSet(viewsets.ModelViewSet):
         if status_param == "inactive":
             queryset = Duration.objects.get_deleted().order_by("days", "name")
         else:
-            queryset = super().get_queryset().filter(status= True)
+            queryset = super().get_queryset()
 
         search = self.request.query_params.get("search")
         if search:
